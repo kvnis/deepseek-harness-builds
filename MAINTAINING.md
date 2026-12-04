@@ -93,17 +93,26 @@ One diff file remains, and it is replacement-only by design:
   Linux target support in the packaging scripts, window and taskbar icon, and a
   reload menu item.
 
-Every pure *insertion* (the `desktopName` manifest entry, the Linux package
-scripts, the Linux window icon, the retention guard, the wasm sharp prebuild)
-lives in `scripts/linux-target-fixups.py` instead. A diff hunk must quote three
-lines of surrounding code, so an insertion dies as soon as that code moves;
+Every edit that is an insertion, or that rewrites one line, lives in
+`scripts/linux-target-fixups.py` instead: the `desktopName` manifest entry, the
+Linux package scripts, the Linux window icon, the retention guard, the wasm
+sharp prebuild, the Host stdout forwarding, and the whole Linux side of
+`prepare-dsh.ts` (its imports, the Electron path, the `cwd` parameter of
+`runPnpm`, and the sharp/office-kit packaging steps). A diff hunk must quote
+three lines of surrounding code, so it dies as soon as that code moves;
 0.2.2-rc.2 rewrote the window options, the retention script and the Host start
-block, and each of those needles killed the patch. The script inserts after one
-matched line and skips work already done, so churn below the anchor is harmless.
+block, and 0.2.3-alpha.3 reordered the Host IPC setup and added a native-package
+step right where `prepare-dsh.ts` needed one — each of those needles killed the
+patch. The script anchors on the single line it changes or precedes and skips
+work already done, so churn around the anchor is harmless. Neither
+`prepare-dsh.ts` nor `src/host-process.ts` is in the diff any more.
 
 The cookie cleanup that used to be a second patch is gone: upstream 0.2.2-rc.2
 calls `removeLegacyHostCookies` before it authenticates, so the profile no
 longer fills up with `dsh-auth-*` cookies.
+
+When a patch does not apply, the run summary names the tag, the hunks that
+moved, and this file, because the failure is otherwise only in a build log.
 
 Adding a patch means dropping another `NNNN-name.patch` in `patches/`; the
 script picks it up in name order and it applies on top of the ones before it.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Widen the Desktop build-path modules to a Linux target.
+"""Widen the Desktop build to a Linux target without a fragile diff.
 
 Upstream rewrites `apps/desktop/scripts/desktop-build-paths.{d.mts,mjs}` almost
 every release: 0.2.2-alpha.2 added a `pnpmStore` path, an `environment`
@@ -7,12 +7,14 @@ parameter and turned `desktopTargetPlatform` into a lookup table. A diff hunk
 anchored on those lines fails the moment they move, so the change lives here as
 narrow rewrites that match the *current* shape and refuse to run otherwise.
 
-Pure insertions next to churning lines live here too, for the same reason: a
-one-line insertion anchored on the line it follows survives every change below
-it, while a diff hunk has to quote the surrounding code and breaks when that
-code moves (0.2.2-rc.2 rewrote the window options and the retention script).
-The manifest entries and the Linux-only guards are all insertions, so they are
-written here and the patch stays a replacement-only diff.
+Insertions next to churning lines live here for the same reason: one anchored on
+the line it precedes survives every change around it, while a diff hunk has to
+quote the surrounding code and breaks when that code moves (0.2.2-rc.2 rewrote
+the window options and the retention script). Single-line rewrites belong here
+too — 0.2.3-alpha.3 reordered the Host IPC setup between the stdout pipe and the
+message listener, which killed a one-line replacement that quoted both. What
+stays in `patches/0001-linux-appimage.patch` is the rest of the packaging
+scripts, and `prepare-dsh.ts` and `src/host-process.ts` are no longer in it.
 
 Run after patches/0001-linux-appimage.patch, before the build. It is idempotent
 and fails loudly, with the file and pattern, when upstream moves again.
@@ -192,6 +194,118 @@ def insert_before(path: Path, pattern: str, addition: str, what: str) -> None:
         return
     path.write_text(text[: match.start()] + addition + text[match.start():], encoding="utf-8")
 
+
+def replace_once(path: Path, pattern: str, repl: str, done: str, what: str) -> None:
+    """Replace the one line matching `pattern`; skip when `done` is already in the file.
+
+    A diff hunk around a single changed line still quotes the lines after it, so
+    it dies when upstream reorders that block — 0.2.3-alpha.3 put the Host
+    channel receivers between the stdout pipe and the message listener. Matching
+    the changed line alone says what was meant and fails only when that line
+    itself changes.
+    """
+    text = path.read_text(encoding="utf-8")
+    if done in text:
+        return
+    new, count = re.subn(pattern, lambda _match: repl, text, flags=re.M)
+    if count != 1:
+        die(f"{path.name}: {what}: expected one line matching /{pattern}/, found {count}")
+    path.write_text(new, encoding="utf-8")
+
+
+HOST_OUTPUT_FORWARDING = """/**
+ * Copy Host output to the Desktop console without making that optional destination fatal.
+ * @param source - Host stdout capture, when the child runs with a piped stdout.
+ */
+function forwardHostOutput(source: NodeJS.ReadableStream | null | undefined): void {
+  if (source === null || source === undefined) return
+  let writable = true
+  process.stdout.on('error', () => { writable = false })
+  source.on('data', (chunk: Buffer | string) => {
+    if (!writable) return
+    try { process.stdout.write(chunk) }
+    catch { writable = false }
+  })
+}
+
+"""
+
+
+def forward_host_output(path: Path) -> None:
+    """Keep a closed Desktop stdout from turning into a Host failure."""
+    insert_before(
+        path,
+        r"(?m)^/\*\* One Web backend running under the Electron executable in Node mode\. \*/\n",
+        HOST_OUTPUT_FORWARDING,
+        "DesktopHostProcess class comment",
+    )
+    replace_once(
+        path,
+        r"(?m)^    child\.stdout\?\.pipe\(process\.stdout\)$",
+        "    forwardHostOutput(child.stdout)",
+        "    forwardHostOutput(child.stdout)\n",
+        "Host stdout pipe",
+    )
+
+
+LINUX_PACKAGING_STEPS = """    if (target.platform === 'linux') {
+      await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:sharp-wasm', () => stageLinuxSharpWasm({
+        root: DSH_OUTPUT_ROOT,
+        staging: join(BUILD_ROOT, 'sharp-wasm'),
+        pnpm: (args, cwd) => runPnpm(args, cwd),
+      }))
+      await packagingStep(process.env.DSH_DESKTOP_PACKAGING_RUN_DIR, 'runtime:office-kit-patch', async () => {
+        patchLinuxOfficeKitEngineProbe(DSH_OUTPUT_ROOT)
+      })
+    }
+"""
+
+
+def add_linux_packaging_steps(path: Path) -> None:
+    """Patch the desktop runtime the way the Linux target needs it.
+
+    Three single-line rewrites and two insertions, all anchored on the line they
+    change or the line they precede: this module is rewritten by almost every
+    upstream release, and a hunk quoting its surroundings does not survive that.
+    The sharp staging has to run in the prepared runtime with its own working
+    directory, hence the `cwd` parameter the two rewrites add.
+    """
+    insert_before(
+        path,
+        r"(?m)^import \{ desktopRuntimeFileExclusion \} from '\./runtime-file-policy\.ts'\n",
+        "import { stageLinuxSharpWasm } from './linux-sharp.ts'\n"
+        "import { patchLinuxOfficeKitEngineProbe } from './linux-office-kit.ts'\n",
+        "runtime file policy import",
+    )
+    replace_once(
+        path,
+        r"(?m)^const NODE = join\(BUILD_PATHS\.electron, process\.platform === 'win32' \? 'electron\.exe' : 'Electron\.app/Contents/MacOS/Electron'\)$",
+        "const NODE = join(BUILD_PATHS.electron, process.platform === 'win32' ? 'electron.exe' : process.platform === 'linux' ? 'electron' : 'Electron.app/Contents/MacOS/Electron')",
+        "process.platform === 'linux' ? 'electron'",
+        "Electron executable path",
+    )
+    replace_once(
+        path,
+        r"(?m)^function runPnpm\(args: readonly string\[\]\): Promise<void> \{$",
+        "function runPnpm(args: readonly string[], cwd: string = BUILD_ROOT): Promise<void> {",
+        "args: readonly string[], cwd: string",
+        "runPnpm signature",
+    )
+    replace_once(
+        path,
+        r"(?m)^      cwd: BUILD_ROOT,$",
+        "      cwd,",
+        "\n      cwd,\n",
+        "runPnpm working directory",
+    )
+    insert_before(
+        path,
+        r"(?m)^    if \(process\.platform === 'darwin' && process\.env\.DSH_DESKTOP_UNSIGNED !== '1'\) \{\n",
+        LINUX_PACKAGING_STEPS,
+        "macOS signing block",
+    )
+
+
 def guard_linux_retention(path: Path) -> None:
     """Refuse desktop retention for the local Linux target.
 
@@ -279,6 +393,8 @@ def main() -> None:
     add_linux_window_icon(workspace / "apps" / "desktop" / "src" / "main.ts")
     add_linux_package_entries(workspace / "apps" / "desktop" / "package.json")
     add_root_linux_script(workspace / "package.json")
+    add_linux_packaging_steps(root / "prepare-dsh.ts")
+    forward_host_output(workspace / "apps" / "desktop" / "src" / "host-process.ts")
 
     for path, needle in (
         (declaration, WIDE_PLATFORM),
@@ -290,6 +406,9 @@ def main() -> None:
         (workspace / "apps" / "desktop" / "src" / "main.ts", "process.platform === 'linux' ? { icon: desktopIconPath() }"),
         (workspace / "apps" / "desktop" / "package.json", "package:linux:x64:unsigned"),
         (workspace / "package.json", "package:desktop:linux:x64:unsigned"),
+        (root / "prepare-dsh.ts", "runtime:office-kit-patch"),
+        (root / "prepare-dsh.ts", "cwd: string = BUILD_ROOT"),
+        (workspace / "apps" / "desktop" / "src" / "host-process.ts", "forwardHostOutput(child.stdout)"),
     ):
         if needle not in path.read_text(encoding="utf-8"):
             die(f"{path.name}: widening did not land")

@@ -162,11 +162,30 @@ apply_strict() {
   git -C "$upstream" apply --verbose "$1"
 }
 
+# A failed run is read by whoever maintains this next, usually from the summary
+# and six days later. Name the tree, the hunks that moved, and the file that
+# says how to re-anchor them, so the run does not need to be re-read in the log.
+report_failure() {
+  local target=$1 output=$2
+  local tag
+  tag=$(git -C "$upstream" describe --tags --exact-match 2>/dev/null || echo 'unknown tag')
+  {
+    printf '**%s does not apply to `%s`.**\n\n' "$(basename "$target")" "$tag"
+    echo '```'
+    printf '%s\n' "$output" | grep -E 'FAILED at|out of [0-9]+ hunks|patch does not apply' | head -20 || true
+    echo '```'
+    echo 'Re-anchor it as `MAINTAINING.md` → *Rebuilding a patch* describes. Edits that'
+    echo 'insert or rewrite a single line belong in `scripts/linux-target-fixups.py`,'
+    echo 'which anchors on that line instead of quoting its neighbours.'
+  } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
+
 apply_with_fuzz() {
   local target=$1
   local dry_run
   dry_run=$(cd "$upstream" && patch -p1 --fuzz=2 --forward --batch --no-backup-if-mismatch --dry-run < "$target" 2>&1) || {
     printf '%s\n' "$dry_run" >&2
+    report_failure "$target" "$dry_run"
     echo "apply-linux-patch: fuzz dry run failed for $(basename "$target"); the patch needs updating" >&2
     exit 1
   }
