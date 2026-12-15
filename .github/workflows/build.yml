@@ -198,8 +198,24 @@ jobs:
       - name: Clone upstream release tag
         run: git clone --depth 1 --branch "$TAG" https://github.com/deepseek-ai/deepseek-harness.git upstream
 
-      - name: Apply Linux patch
-        run: bash "$GITHUB_WORKSPACE/scripts/apply-linux-patch.sh" upstream
+      # Upstream 0.3.0 packages linux-x64 natively (an unsigned local AppImage
+      # target, an Electron-safe sharp distribution, an engine-probing office
+      # kit), so trees that have it are built with upstream's own script and no
+      # patch at all: a diff that quotes their packaging code cannot break on a
+      # refactor we do not care about. Trees without it (0.2.x and earlier) keep
+      # the patched flow, which applies scripts/apply-linux-patch.sh and the
+      # fixups that add the same target by hand.
+      - name: Prepare Linux target
+        id: target
+        run: |
+          set -euo pipefail
+          if grep -q '"package:linux:x64:local"' upstream/apps/desktop/package.json; then
+            echo "Upstream packages linux-x64 natively; building its own unsigned local target without a patch." >> "$GITHUB_STEP_SUMMARY"
+            echo 'mode=native' >> "$GITHUB_OUTPUT"
+          else
+            bash "$GITHUB_WORKSPACE/scripts/apply-linux-patch.sh" upstream
+            echo 'mode=patched' >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-node@v5
         with:
@@ -218,13 +234,21 @@ jobs:
           done
           exit 1
 
-      # DSH_LINUX_APPIMAGE_UPDATE_INFO is deliberately not set: the build then
-      # leaves .upd_info empty, so the AppImage never updates itself.
       - name: Build AppImage
         working-directory: upstream
         env:
           CI: true
-        run: pnpm --filter @deepseek-ai/dsh-desktop run package:linux:x64:unsigned
+          DSH_TELEMETRY_DISABLED: '1'
+        run: |
+          if [ "${{ steps.target.outputs.mode }}" = native ]; then
+            # The native local target builds unsigned with publish disabled, so
+            # it embeds no update source on its own.
+            pnpm --filter @deepseek-ai/dsh-desktop run package:linux:x64:local
+          else
+            # The patched path only: with DSH_LINUX_APPIMAGE_UPDATE_INFO unset,
+            # the build leaves .upd_info empty, so the AppImage never updates itself.
+            pnpm --filter @deepseek-ai/dsh-desktop run package:linux:x64:unsigned
+          fi
 
       - name: Verify no embedded update source
         working-directory: upstream
@@ -329,3 +353,39 @@ jobs:
             gh release edit "$LATEST_TAG" --latest
           fi
           echo "Published $TAG (prerelease=$prerelease, latest=$latest)." >> "$GITHUB_STEP_SUMMARY"
+
+  # A build that cannot succeed retries every quarter hour with a one-hour
+  # backoff, which is invisible unless someone reads the Actions tab — the
+  # 0.3.0 breakage sat failing for three days before anyone noticed. So a
+  # failing build files its own issue and keeps it current until a run goes
+  # green; the next session starts from an issue instead of a stale log.
+  notify:
+    needs: [resolve, build]
+    if: ${{ always() && (needs.resolve.result == 'failure' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Open or update the build breakage issue
+        run: |
+          set -euo pipefail
+          title='Upstream release build failing'
+          {
+            echo "The build workflow failed for: ${{ needs.resolve.outputs.tags || 'unresolved tags' }}"
+            echo
+            echo "Failed run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo 'Read the failed step in that run before changing anything, then follow'
+            echo 'MAINTAINING.md → *Rebuilding a patch* for a patch failure, or the notes on the'
+            echo 'native build path for a packaging failure. This issue is opened and updated by'
+            echo 'CI; close it once a build goes green again.'
+          } > /tmp/issue-body.md
+          number=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "${number:-}" ]; then
+            gh issue comment "$number" --body-file /tmp/issue-body.md
+          else
+            gh issue create --title "$title" --body-file /tmp/issue-body.md
+          fi

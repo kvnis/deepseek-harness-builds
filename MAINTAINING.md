@@ -29,14 +29,33 @@ try again. A manual dispatch ignores that backoff: dispatching is the retry.
    otherwise be skipped forever. A release here counts as built only when its
    AppImage is attached, so a release left without assets is rebuilt.
 2. `build` runs once per queued tag, one at a time (`max-parallel: 1`), so the
-   newest release is created last and GitHub's Latest pointer lands on it. Each
-   job checks out the tag and runs `scripts/apply-linux-patch.sh`, which applies
-   every `patches/*.patch` in file-name order, each strictly, falls back to
-   `patch --fuzz=2` when upstream only moved context lines (replaying the earlier
-   patches on the reset checkout), and then verifies that every line each patch
-   adds is present and no `.rej` or conflict markers remain. It installs
-   dependencies (three attempts, for registry flakiness) and runs
-   `pnpm --filter @deepseek-ai/dsh-desktop run package:linux:x64:unsigned`.
+   newest release is created last and GitHub's Latest pointer lands on it.
+   Each job checks out the tag and picks one of two build modes:
+
+   - **Native (0.3.0 and newer):** upstream packages `linux-x64` itself, with
+     an unsigned local AppImage target (`package:linux:x64:local`), an
+     Electron-safe sharp distribution, an engine-probing office kit and a
+     static AppImage runtime. The job detects
+     `"package:linux:x64:local"` in `apps/desktop/package.json`, applies no
+     patch at all, and runs upstream's own
+     `package:linux:x64:local`. That build is unsigned with publishing
+     disabled (`publish: null`), so it embeds no update source by itself.
+     Ride upstream's flow here and never patch what upstream already does:
+     the 0.3.0 refactor made the old patch fail on eight files at once, and
+     every future packaging refactor is now invisible to this repository.
+   - **Patched (0.2.x and older):** the job runs `scripts/apply-linux-patch.sh`,
+     which applies every `patches/*.patch` in file-name order, each strictly,
+     falls back to `patch --fuzz=2` when upstream only moved context lines
+     (replaying the earlier patches on the reset checkout), and then verifies
+     that every line each patch adds is present and no `.rej` or conflict
+     markers remain. It then runs `package:linux:x64:unsigned`, the script the
+     patch adds, which leaves `.upd_info` empty because
+     `DSH_LINUX_APPIMAGE_UPDATE_INFO` is deliberately unset.
+
+   Both modes install dependencies (three attempts, for registry flakiness)
+   and write the AppImage to
+   `apps/desktop/.desktop-build/targets/linux-x64/unsigned-artifacts`, which
+   every later step locates by glob.
 3. `DSH_LINUX_APPIMAGE_UPDATE_INFO` is deliberately unset, so `.upd_info` stays
    empty, and the job fails if `gh-releases-zsync` turns up in it anyway. A build
    that pointed at this repository would update itself under users who installed
@@ -56,6 +75,22 @@ try again. A manual dispatch ignores that backoff: dispatching is the retry.
 
 When nothing is newer than the anchor, `resolve` emits `count=0` and the `build`
 job is skipped; the matrix carries a `["none"]` sentinel so it is never empty.
+
+Two more workflows keep failures from sitting unnoticed:
+
+- `build.yml` has a `notify` job: any failing `resolve` or `build` opens (or
+  comments on) the open issue titled *Upstream release build failing*, naming
+  the tags and the run. The 0.3.0 patch breakage failed every quarter hour for
+  three days before anyone looked; an issue turns that into a visible ping.
+  Close the issue once a build goes green.
+- `canary.yml` runs daily and reads, through the contents API only (no clone),
+  the four entry points the native mode depends on: the
+  `package:linux:x64:local` script, `linux-x64` in `desktop-build-paths.mjs`,
+  and the AppImage target plus `publish: … null` in
+  `electron-builder-config.mjs`. When upstream `main` drops or renames one, it
+  opens the issue *Upstream native Linux packaging changed* — before the
+  release that ships the change fails to build. Deeper packaging changes
+  still surface through the build and its `notify` issue.
 
 Manual runs:
 
@@ -133,6 +168,10 @@ patch -p1 --fuzz=2 --forward --batch --no-backup-if-mismatch \
 git add -A
 git diff --cached --binary > /path/to/patches/NNNN-the-failing-patch.patch
 ```
+
+Before rebuilding a patch, check whether the tag still needs one: trees with
+`package:linux:x64:local` build natively and never touch `patches/`. A patch
+failure on such a tree means the mode detection or the workflow, not the patch.
 
 Keep insertions out of the patch: add them to `scripts/linux-target-fixups.py`
 as another `insert_when_missing` call, which survives changes below its anchor.

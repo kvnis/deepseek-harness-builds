@@ -1,0 +1,71 @@
+name: Upstream Linux packaging canary
+
+on:
+  schedule:
+    # Once a day, between the release-poll ticks: this watches upstream's
+    # default branch so a packaging change surfaces before the release that
+    # ships it, not in a failed build after.
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # No clone: the canary reads the few files that the native build path
+      # needs, through the contents API, so it costs seconds and no disk.
+      - name: Check upstream's native linux-x64 packaging entry points
+        id: check
+        run: |
+          set -euo pipefail
+          upstream=deepseek-ai/deepseek-harness
+          problems=()
+          scripts=$(gh api "repos/$upstream/contents/apps/desktop/package.json" --jq '.content' | base64 -d | jq -r '.scripts["package:linux:x64:local"] // ""')
+          [ -n "$scripts" ] || problems+=('apps/desktop/package.json no longer defines package:linux:x64:local')
+          paths=$(gh api "repos/$upstream/contents/apps/desktop/scripts/desktop-build-paths.mjs" --jq '.content' | base64 -d)
+          grep -q "linux-x64" <<<"$paths" || problems+=('desktop-build-paths.mjs no longer accepts linux-x64')
+          config=$(gh api "repos/$upstream/contents/apps/desktop/scripts/electron-builder-config.mjs" --jq '.content' | base64 -d)
+          grep -q "target: \['AppImage'\]" <<<"$config" || problems+=('electron-builder-config.mjs no longer builds an AppImage for linux')
+          grep -q "publish: update === undefined ? null" <<<"$config" || problems+=('electron-builder-config.mjs no longer disables publishing for unsigned builds')
+          if [ "${#problems[@]}" -gt 0 ]; then
+            printf '%s\n' "${problems[@]}" >> /tmp/canary-problems.md
+          fi
+          if [ -f /tmp/canary-problems.md ]; then
+            cat /tmp/canary-problems.md
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Upstream still packages linux-x64 the way this repository builds it.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update the packaging-change issue
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          title='Upstream native Linux packaging changed'
+          {
+            echo 'The daily canary found that upstream `main` no longer matches the assumptions'
+            echo 'this repository builds on. The next upstream release will probably fail to build.'
+            echo
+            echo 'What moved:'
+            echo '```'
+            cat /tmp/canary-problems.md
+            echo '```'
+            echo
+            echo 'See MAINTAINING.md → *Automation* for the two build modes and what each one'
+            echo 'needs. This issue is opened and updated by the canary; close it once the'
+            echo 'build workflow follows upstream again.'
+          } > /tmp/issue-body.md
+          number=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "${number:-}" ]; then
+            gh issue comment "$number" --body-file /tmp/issue-body.md
+          else
+            gh issue create --title "$title" --body-file /tmp/issue-body.md
+          fi
